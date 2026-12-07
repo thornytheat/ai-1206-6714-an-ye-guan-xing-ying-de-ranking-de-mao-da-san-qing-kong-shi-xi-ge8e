@@ -23,6 +23,7 @@ class DarkSkyPolicySnapshot:
     calibration_priors: dict[str, dict[str, float]]
     created_at_utc: str
     note: str = ""
+    light_audit: dict[str, Any] = None  # type: ignore[assignment]
 
     def to_payload_dict(self) -> dict[str, Any]:
         return {
@@ -35,6 +36,14 @@ class DarkSkyPolicySnapshot:
             "sliding_window": dict(self.sliding_window),
             "clear_window_decay": dict(self.clear_window_decay),
             "calibration_priors": {k: dict(v) for k, v in self.calibration_priors.items()},
+            "light_audit": {
+                "min_nightly_samples": int(self.light_audit["min_nightly_samples"]),
+                "prior_effective_count": float(self.light_audit["prior_effective_count"]),
+                "confidence_level": float(self.light_audit["confidence_level"]),
+                "bortle_sqm_floors": {
+                    str(k): float(v) for k, v in self.light_audit["bortle_sqm_floors"].items()
+                },
+            },
         }
 
     def to_dict(self) -> dict[str, Any]:

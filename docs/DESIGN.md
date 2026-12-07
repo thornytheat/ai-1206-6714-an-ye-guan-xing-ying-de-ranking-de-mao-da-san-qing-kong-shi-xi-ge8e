@@ -14,7 +14,8 @@
 | `terrain_div_mix` | 地貌与光害等级滑动窗口打散及最大余额配额守恒分配 | `mix_terrain_slate` | `src/stargaze_camp_rank/terrain_div_mix/hamilton_mixer.py` | `tests/test_terrain_div_mix.py` |
 | `moonset_rerank` | 月落无月窗与晴空窗半开交集计算、半衰期衰减重排及空池安全状态处理 | `rerank_by_clear_window` | `src/stargaze_camp_rank/moonset_rerank/clear_window_decay.py` | `tests/test_moonset_rerank.py` |
 | `darksky_cfg_hub` | 基于 SQLite WAL 乐观锁发布/回滚权重与观测窗策略并广播失效指纹 | `CLI publish/rollback` / `POST /api/astro/policy/*` | `src/stargaze_camp_rank/darksky_cfg_hub/policy_registry.py` | `tests/test_darksky_cfg_hub.py` |
-| `astro_rank_log` | 绑定 `config_hash` 的观星排单归档台账、防陈旧校验与原子 JSON 导出 | `CLI logs` / `GET /api/astro/logs` | `src/stargaze_camp_rank/astro_rank_log/slate_archive.py` | `tests/test_astro_rank_log.py` |
+| `light_audit` | 独立当夜校准样本台账、先验/当夜收缩融合凭据、Student-t SQM 置信带与 Bortle 光害上限闸门 | `CLI calibration/replay` / `POST /api/astro/calibration/*`、`GET /api/astro/replay` | `src/stargaze_camp_rank/light_audit/service.py` | `tests/test_light_audit.py`、`tests/test_light_audit_integration.py` |
+| `astro_rank_log` | 绑定 `config_hash` 的观星排单归档台账、光害凭据嵌入、防陈旧校验与原子 JSON 导出、按 `run_id` 重放 | `CLI logs/replay` / `GET /api/astro/logs`、`GET /api/astro/replay` | `src/stargaze_camp_rank/astro_rank_log/slate_archive.py` | `tests/test_astro_rank_log.py`、`tests/test_light_audit_integration.py` |
 
 ## 3. 关键边界条件与防错设计
 | 边界场景 | 潜在风险 | 本项目设计策略 | 代码实现 | 验证测试 |
@@ -27,10 +28,16 @@
 | 非整除目标展示数的地貌配额切分 | 各自四舍五入后总名额与目标 `slate_size` 产生偏差 | 采用最大余额（Hamilton）算法按余数降序补齐名额并校验总量精确守恒 | `src/stargaze_camp_rank/terrain_div_mix/hamilton_mixer.py` | `tests/test_terrain_div_mix.py::TestTerrainDivMix::test_hamilton_quota_conservation` |
 | 策略并发发布与历史回滚覆盖 | 后发陈旧请求无条件覆盖最新已生效版本 | SQLite `BEGIN IMMEDIATE` 事务校验 `expected_version`，拒绝过期提交 | `src/stargaze_camp_rank/darksky_cfg_hub/policy_registry.py` | `tests/test_darksky_cfg_hub.py::TestDarkskyCfgHub::test_optimistic_lock_rejects_stale_version` |
 | 策略变更后下游缓存陈旧复用或阶段成环 | 修改特征权重或晴空衰变参数后仍命中旧缓存结果 | 迭代版 Tarjan 强连通环检测 + 基于 `config_hash` 的跨模块自动缓存失效 | `src/stargaze_camp_rank/core/darksky_wal_store.py` | `tests/test_end_to_end.py::TestEndToEnd::test_policy_hash_invalidation_across_modules` |
+| 某批候选构成带偏同一营地的当夜光害估计与拒识 | 直接用当批候选统计量做校准，偏置批次自我强化拒识结论 | 校准样本独立建账（`light_calibration_samples`），与候选批次物理隔离；凭据指纹仅依赖台账样本与先验，候选增删不改变融合统计量 | `src/stargaze_camp_rank/light_audit/service.py` | `tests/test_light_audit_integration.py::TestLightAuditIntegration::test_evidence_independent_of_candidate_cohort_composition` |
+| 当夜样本不足时用先验置信带误拒营地 | 先验单独作用下仍输出可执行拒绝带，正常暗夜营地被大面积拦截 | 当夜有效样本低于 `min_nightly_samples` 时标记 `global_prior_only` 且 `band_enforceable=false`，闸门让位；仅收缩凭据生效时才按置信带下界裁定 | `src/stargaze_camp_rank/light_audit/light_fusion.py` | `tests/test_light_audit.py::TestBortleBandGate::test_prior_only_credential_always_passes` |
+| 校准样本撤回后旧凭据被新排单复用 | 缓存或台账残留已撤回样本，撤回不生效 | 样本软撤回保留审计行；新凭据排除撤回样本并改变指纹，精排缓存键含 `evidence_fingerprint` 使其天然失效 | `src/stargaze_camp_rank/light_audit/service.py`、`src/stargaze_camp_rank/sky_fine_ranker/service.py` | `tests/test_light_audit_integration.py::TestLightAuditIntegration::test_revocation_changes_credential_and_blocks_band_crossing_camp` |
+| 策略回滚后无法复原历史排单当时的排名与凭据 | 重算会掺入新策略或新样本，审计不可回溯 | 归档行原子嵌入 `calibration_evidence_json`；replay 只读快照不重算，返回当时排名、凭据与策略哈希并标注当前是否一致 | `src/stargaze_camp_rank/astro_rank_log/slate_archive.py` | `tests/test_light_audit_integration.py::TestLightAuditIntegration::test_rollback_then_replay_restores_ranking_under_historical_policy` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与传播一致性**：`darksky_cfg_hub` 每次发布或回滚均在 SQLite WAL 单事务内递增版本号并生成规范 `config_hash`，随后触发 `sky_fine_ranker`、`moonset_rerank` 与 `astro_rank_log` 三个下游模块的缓存失效与版本对齐校验。
-- **确定性与数值守恒**：同配置哈希与同输入样本集合在单条或填充批处理下保持逐元素一致（误差 `< 1e-9`）；精排概率在 `Decimal` 域内满足总和精确为 `1`；地貌配额整数总和精确等于有效展示容量。
+- **校准凭据可复核与范围显式化**：每张排单附带的光害凭据逐特征记录先验、当夜样本 ID 与统计量、收缩权重、融合均值/方差、Student-t 置信带及 `evidence_source`（`global_prior_only` / `shrinkage_blend`），全局先验与当夜样本各自的适用范围可由审计人直接复核。
+- **凭据-精排-归档三位一体**：精排冻结统计量由凭据导出，精排缓存键与归档行均携带同一 `evidence_fingerprint`；样本撤回改变指纹即切断新排单对旧凭据的复用，而历史归档快照保持不可变。
+- **确定性与数值守恒**：同配置哈希与同输入样本集合在单条或填充批处理下保持逐元素一致（误差 `< 1e-9`）；精排概率在 `Decimal` 域内满足总和精确为 `1`；地貌配额整数总和精确等于有效展示容量；Student-t 分位数与标准临界值表误差 `< 1e-4`。
 - **幂等写入与原子落盘**：审计归档采用 `tempfile.NamedTemporaryFile` 与 `os.replace` 原子替换；在目标目录不可写或父路径为普通文件时显式返回结构化降级状态而不破坏主排单响应。
 
 ## 5. 当前范围与运行边界

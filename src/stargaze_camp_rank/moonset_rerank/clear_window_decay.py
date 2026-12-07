@@ -52,12 +52,17 @@ def resolve_empty_pool_status(
     ood_rejected_count: int,
     window_blocked_count: int,
     final_count: int,
+    light_band_rejected_count: int = 0,
 ) -> str:
     """Return explicit diagnostic status code when candidate pool produces empty slate."""
     if final_count > 0:
         return "OK"
-    if initial_eligible_count == 0 and ood_rejected_count == 0:
+    if initial_eligible_count == 0 and ood_rejected_count == 0 and light_band_rejected_count == 0:
         return "EMPTY_POOL"
+    # The light-pollution confidence-band gate runs before fine ranking; if it removes
+    # every candidate the empty slate is attributable to that gate, not free-energy OOD.
+    if light_band_rejected_count > 0 and ood_rejected_count == 0 and window_blocked_count == 0:
+        return "LIGHT_BAND_ALL_REJECTED"
     if ood_rejected_count > 0 and window_blocked_count == 0:
         return "ALL_OOD_REJECTED"
     if window_blocked_count > 0:

@@ -54,6 +54,7 @@ class SkyFineRankerService:
         camps: Sequence[CampTelemetry],
         policy: DarkSkyPolicySnapshot,
         frozen_stats: FrozenScalerStats | None = None,
+        evidence_fingerprint: str = "",
     ) -> FineRankingResult:
         """Score valid camps with frozen Welford normalization, OOD gate, and shifted Softmax."""
         valid_camps = [c for c in camps if not c.is_padding]
@@ -61,7 +62,10 @@ class SkyFineRankerService:
         batch_key = canonical_config_hash(
             {"camp_ids": [c.camp_id for c in valid_camps], "vals": [c.feature_vector() for c in valid_camps]}
         )
-        cache_key = (policy.config_hash, expedition.raw_fingerprint, batch_key)
+        # The calibration credential fingerprint is part of the cache key: revoking
+        # a same-night sample changes the fused statistics and must never reuse a
+        # ranking computed under the withdrawn evidence.
+        cache_key = (policy.config_hash, expedition.raw_fingerprint, batch_key, evidence_fingerprint)
 
         with self._lock:
             if self._active_hash and self._active_hash != policy.config_hash:
@@ -77,6 +81,7 @@ class SkyFineRankerService:
                     decimal_prob_sum=cached.decimal_prob_sum,
                     cache_hit=True,
                     padding_ignored=padding_ignored,
+                    evidence_fingerprint=cached.evidence_fingerprint,
                 )
 
         active_stats = frozen_stats or build_frozen_stats_from_priors(
@@ -128,6 +133,7 @@ class SkyFineRankerService:
                 decimal_prob_sum=Decimal("0"),
                 cache_hit=False,
                 padding_ignored=padding_ignored,
+                evidence_fingerprint=evidence_fingerprint,
             )
             with self._lock:
                 self._cache[cache_key] = result
@@ -177,6 +183,7 @@ class SkyFineRankerService:
             decimal_prob_sum=prob_sum,
             cache_hit=False,
             padding_ignored=padding_ignored,
+            evidence_fingerprint=evidence_fingerprint,
         )
         with self._lock:
             self._cache[cache_key] = result

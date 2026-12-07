@@ -12,6 +12,7 @@ from stargaze_camp_rank.astro_rank_log.contracts import (
     CampDecisionRecord,
 )
 from stargaze_camp_rank.astro_rank_log.slate_archive import (
+    fetch_run_by_id,
     fetch_slate_runs,
     persist_slate_run,
 )
@@ -50,11 +51,24 @@ class AstroRankLogService:
         ood_items: list[dict[str, Any]],
         diversity_metrics: dict[str, Any],
         export_path: str | Path | None = None,
+        light_gate_items: list[dict[str, Any]] | None = None,
+        calibration_evidence: dict[str, Any] | None = None,
     ) -> ArchivedSlateRecord:
-        """Archive complete ranking slate, excluded candidates, and policy metadata."""
+        """Archive complete ranking slate, excluded candidates, and policy metadata.
+
+        The calibration credential actually consumed by the fine-ranker is
+        embedded in the same atomic row as the slate, so the archive always
+        carries the same evidence the ranking was produced with.
+        """
+        light_gate_items = light_gate_items or []
         final_slate = [entry.to_dict() for entry in rerank_result.final_slate]
         blocked_items = [item.to_dict() for item in rerank_result.window_blocked]
-        excluded = list(quarantined_items) + list(ood_items) + blocked_items
+        excluded = (
+            list(quarantined_items)
+            + list(ood_items)
+            + list(light_gate_items)
+            + blocked_items
+        )
 
         decisions: list[CampDecisionRecord] = []
         for entry in rerank_result.final_slate:
@@ -93,6 +107,18 @@ class AstroRankLogService:
                     clear_overlap_minutes=0.0,
                 )
             )
+        for lg_item in light_gate_items:
+            decisions.append(
+                CampDecisionRecord(
+                    camp_id=str(lg_item.get("camp_id", "unknown")),
+                    terrain=str(lg_item.get("terrain", "unknown")),
+                    bortle_class=int(lg_item.get("bortle_class", 9)),
+                    disposition="LIGHT_BAND_REJECTED",
+                    reason_code=str(lg_item.get("reason_code", "LIGHT_BAND_EXCEEDS_BORTLE_LIMIT")),
+                    final_score=0.0,
+                    clear_overlap_minutes=0.0,
+                )
+            )
         for blk_item in rerank_result.window_blocked:
             decisions.append(
                 CampDecisionRecord(
@@ -110,6 +136,7 @@ class AstroRankLogService:
             "final_count": len(rerank_result.final_slate),
             "quarantined_count": len(quarantined_items),
             "ood_rejected_count": len(ood_items),
+            "light_band_rejected_count": len(light_gate_items),
             "window_blocked_count": len(rerank_result.window_blocked),
             "mean_final_score": round(rerank_result.mean_final_score, 9),
             "mean_overlap_minutes": round(rerank_result.mean_overlap_minutes, 3),
@@ -126,6 +153,7 @@ class AstroRankLogService:
             metrics=metrics,
             decisions=decisions,
             export_path=export_path,
+            calibration_evidence=calibration_evidence,
         )
         with self._lock:
             self._query_cache.clear()
@@ -170,3 +198,30 @@ class AstroRankLogService:
         with self._lock:
             self._query_cache[cache_key] = response
         return response
+
+    def replay_run(self, run_id: str, active_policy: DarkSkyPolicySnapshot) -> dict[str, Any]:
+        """Return the immutable archived ranking and its calibration credential by run_id.
+
+        Replay reads the snapshot persisted at ranking time; it never reruns the
+        pipeline. After a policy rollback or calibration-sample withdrawal the
+        caller therefore gets back exactly the ranking and evidence in force
+        when the original slate was produced.
+        """
+        record = fetch_run_by_id(self.store, run_id)
+        return {
+            "replay": True,
+            "run_id": record.run_id,
+            "expedition_id": record.expedition_id,
+            "archived_policy_version": record.policy_version,
+            "archived_config_hash": record.config_hash,
+            "active_policy_version": active_policy.version,
+            "active_config_hash": active_policy.config_hash,
+            "matches_active_policy": record.config_hash == active_policy.config_hash,
+            "pool_status": record.pool_status,
+            "evidence_fingerprint": record.evidence_fingerprint,
+            "calibration_evidence": record.calibration_evidence,
+            "final_slate": record.final_slate,
+            "excluded": record.excluded,
+            "metrics": record.metrics,
+            "created_at_utc": record.created_at_utc,
+        }

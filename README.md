@@ -12,7 +12,8 @@
 - **地貌滑动窗打散与最大余额配额 (`terrain_div_mix`)**：结合最大余额法（Hamilton 配额分配）保证高山、荒漠、高原、海岸四类地貌名额严格守恒等于目标展示数，并在滑动窗口内限制同地貌与同波特尔等级连屏。
 - **月落晴空窗时效重排 (`moonset_rerank`)**：按半开 UTC 区间求取观测窗、无月暗夜窗与晴空预报窗交集，按半衰期衰减系数与有效覆盖率重排，并对空候选池给出显式安全状态码。
 - **版本化策略治理 (`darksky_cfg_hub`)**：基于 SQLite WAL `BEGIN IMMEDIATE` 事务乐观锁发布与回滚精排权重和观测窗策略，更新 `config_hash` 并自动失效下游精排、重排与归档缓存。
-- **配置绑定审计归档 (`astro_rank_log`)**：将最终观星营地排单、拦截清单、配额统计与当前 `config_hash` 写入 SQLite WAL 审计台账，支持临时文件 + 原子替换导出 JSON 报告。
+- **可复核光害校准凭据与置信带闸门 (`light_audit`)**：独立台账管理当夜 SQM 校准样本（与候选批次隔离，避免候选构成带偏拒识）；按有效样本量裁定全局先验（`global_prior_only`）与先验/当夜收缩融合（`shrinkage_blend`）的适用范围，基于 Student-t 置信带下界对照 Bortle 光害上限决定入榜资格，越限营地以 `LIGHT_BAND_EXCEEDS_BORTLE_LIMIT` 拒绝；样本软撤回即改变凭据指纹并使旧缓存失效。
+- **配置绑定审计归档与重放 (`astro_rank_log`)**：将最终观星营地排单、拦截清单、配额统计、光害校准凭据与当前 `config_hash` 写入 SQLite WAL 审计台账，支持临时文件 + 原子替换导出 JSON 报告，并可按 `run_id` 只读重放当时的排名与凭据（回滚/撤回后仍可审计）。
 
 ## 快速运行
 
@@ -32,7 +33,26 @@ PYTHONPATH=src python3 -m stargaze_camp_rank.server
 
 - `GET /healthz`：服务健康检查与当前活跃策略版本/配置哈希
 - `GET /routes`：路由目录清单
-- `POST /api/astro/rank`：执行观星营地精排、地貌打散与月落晴空重排
+- `POST /api/astro/rank`：执行观星营地精排、地貌打散与月落晴空重排（默认携带光害校准凭据；请求体可传 `use_light_audit:false` 关闭、`night_utc_date` 指定夜标签）
 - `POST /api/astro/policy/publish`：乐观锁发布新权重与观测窗策略
 - `POST /api/astro/policy/rollback`：乐观锁回滚至历史策略版本
 - `GET /api/astro/logs`：查询历史排单与审计摘要
+- `POST /api/astro/calibration/register`：注册一条当夜 SQM 校准样本
+- `POST /api/astro/calibration/revoke`：软撤回一条校准样本（保留审计行）
+- `GET /api/astro/calibration/samples`：按夜/撤回状态查询校准样本
+- `GET /api/astro/replay?run_id=...`：只读重放历史排单，返回当时排名与光害凭据
+
+## 校准凭据与重放（CLI）
+
+```bash
+# 注册 / 撤回当夜校准样本
+PYTHONPATH=src python3 -m stargaze_camp_rank.cli calibration register --sample-file sqm_sample.json
+PYTHONPATH=src python3 -m stargaze_camp_rank.cli calibration revoke --sample-id S-1 --reason "sensor recall"
+PYTHONPATH=src python3 -m stargaze_camp_rank.cli calibration list --night-utc-date 2026-12-06
+
+# 排单（默认启用光害凭据；--no-light-audit 可回退旧路径）
+PYTHONPATH=src python3 -m stargaze_camp_rank.cli rank --export slate.json
+
+# 回滚策略后重放原排单，拿回当时排名与凭据
+PYTHONPATH=src python3 -m stargaze_camp_rank.cli replay --run-id RUN-XXXXXXXXXXXX
+```

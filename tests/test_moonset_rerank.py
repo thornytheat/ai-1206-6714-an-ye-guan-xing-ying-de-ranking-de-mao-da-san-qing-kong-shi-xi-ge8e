@@ -140,6 +140,18 @@ class TestMoonsetRerank(unittest.TestCase):
             res_ood = reranker.rerank(exp, empty_div, policy, ood_rejected_count=3)
             self.assertEqual(res_ood.pool_status, "ALL_OOD_REJECTED")
 
+            res_light = reranker.rerank(
+                exp, empty_div, policy, ood_rejected_count=0, light_band_rejected_count=4
+            )
+            self.assertEqual(res_light.pool_status, "LIGHT_BAND_ALL_REJECTED")
+
+            # Mixed OOD + light-band rejections keep the generic OOD status rather
+            # than misattributing an empty slate solely to the light gate.
+            res_mixed = reranker.rerank(
+                exp, empty_div, policy, ood_rejected_count=2, light_band_rejected_count=2
+            )
+            self.assertEqual(res_mixed.pool_status, "ALL_OOD_REJECTED")
+
     def test_cache_invalidation_on_policy_publish(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = DarkSkyWalStore(Path(tmp) / "mcache.sqlite3")

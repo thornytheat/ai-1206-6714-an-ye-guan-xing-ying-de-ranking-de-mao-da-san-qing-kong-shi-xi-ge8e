@@ -33,5 +33,21 @@
     "seeing_arcsec": {"mean": 1.65, "std": 0.62},
     "horizon_clearance_deg": {"mean": 72.0, "std": 11.5},
     "wind_gust_mps": {"mean": 4.8, "std": 2.4}
+  },
+  "light_audit": {
+    "min_nightly_samples": 3,
+    "prior_effective_count": 10.0,
+    "confidence_level": 0.95,
+    "bortle_sqm_floors": {
+      "1": 21.75,
+      "2": 21.55,
+      "3": 21.25,
+      "4": 20.75,
+      "5": 20.0,
+      "6": 19.0,
+      "7": 18.5,
+      "8": 18.0,
+      "9": 17.0
+    }
   }
 }

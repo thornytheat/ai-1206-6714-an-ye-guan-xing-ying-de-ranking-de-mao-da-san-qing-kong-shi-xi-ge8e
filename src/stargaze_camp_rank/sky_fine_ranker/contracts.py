@@ -86,6 +86,7 @@ class FineRankingResult:
     decimal_prob_sum: Decimal
     cache_hit: bool
     padding_ignored: int
+    evidence_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -96,6 +97,7 @@ class FineRankingResult:
             "decimal_prob_sum": str(self.decimal_prob_sum),
             "cache_hit": self.cache_hit,
             "padding_ignored": self.padding_ignored,
+            "evidence_fingerprint": self.evidence_fingerprint,
             "ranked_camps": [c.to_dict() for c in self.ranked_camps],
             "ood_rejected": [o.to_dict() for o in self.ood_rejected],
         }

@@ -51,10 +51,35 @@ $$I_j = [\text{obs\_start}, \text{obs\_end}) \cap [\text{moonset\_start}, \text{
 $$d_j = r_j \cdot 2^{-\Delta t_j / H}$$
 终排分 $\text{final\_score}_j = (1 - \alpha)\,\text{fine\_prob}_j + \alpha\, d_j$。若候选池为空或无任何营地满足最低净晴空时长，返回安全状态码 `EMPTY_POOL` / `ALL_OOD_REJECTED` / `NO_CLEAR_WINDOW`，不产生除零异常。
 
+### 2.5 光害校准凭据、收缩融合与置信带闸门
+校准样本来自**独立的当夜校准样本台账**（`light_calibration_samples`），与当批候选营地严格分离：候选批次的构成变化不会移动用于裁定同一营地拒识的当夜估计，从源头杜绝候选构成带偏。
+
+- **适用范围裁定（先验 vs 当夜样本）**：对特征 $k$，设全局策略先验 $(\mu_0, \sigma_0)$ 的有效样本量为 $\kappa$，当夜有效（未撤回）样本数为 $n$，当夜 Welford 统计量为 $(\mu_n, \sigma_n^2)$。
+  - 当 $n < n_{\min}$（`min_nightly_samples`，默认 3）：凭据来源标记 `global_prior_only`，融合统计量等于先验，先验仅用于归一化，**不产生可执行置信带**（`band_enforceable=false`），光害闸门一律放行。
+  - 当 $n \ge n_{\min}$：凭据来源标记 `shrinkage_blend`，先验权重 $w_0=\kappa/(\kappa+n)$，当夜权重 $w_n=n/(\kappa+n)$：
+    $$\mu_f = w_0\mu_0 + w_n\mu_n, \qquad \sigma_f^2 = \underbrace{w_0\sigma_0^2 + w_n\sigma_n^2}_{\text{组内}} + \underbrace{w_0 w_n(\mu_0-\mu_n)^2}_{\text{组间分歧}}$$
+- **SQM 置信带**：仅对天空质量特征 `sqm_mag` 构建，临界值取自由度 $\nu=\kappa+n-1$ 的 Student-t 分位数 $t_{(1+\gamma)/2,\,\nu}$（$\gamma$ 为 `confidence_level`，默认 0.95，分位数由正则化不完全 Beta 函数在标准库内实现）：
+  $$\text{band} = [\,\mu_f - t\,\sigma_{f,\text{safe}},\ \mu_f + t\,\sigma_{f,\text{safe}}\,]$$
+- **光害上限闸门**：Bortle 等级 $b$ 对应 SQM 下限（越暗 SQM 越高）$L_b$。仅当凭据可执行且置信带**下界** $\text{band}_{\text{lower}} < L_b$ 时，营地以 `LIGHT_BAND_EXCEEDS_BORTLE_LIMIT` 拒绝入榜；下界不低于上限则整段不确定性都与该等级相容，放行。
+- **凭据指纹与冻结统计量**：对先验、当夜有效样本明细、撤回样本 ID 与闸门参数做规范哈希得到 `evidence_fingerprint`；精排消费的冻结 Welford 统计量由同一凭据逐特征导出，归档排单原样嵌入该凭据。
+- **样本撤回**：样本为软撤回（审计行永久保留，置 `is_revoked`）。撤回后新凭据不再包含该样本，指纹随之改变；精排缓存键包含凭据指纹，因此受影响凭据不可能被新排单复用。历史排单仍持有自己归档时嵌入的凭据，不受后续撤回影响。
+
 ## 3. 错误码与状态传播规范
 - `ERR_INVALID_EXPEDITION` (HTTP 400)：观测参数缺失、类型错误或时间窗口 `start >= end`。
 - `ERR_INVALID_HALF_OPEN_WINDOW` (隔离原因码)：单条营地月落或晴空窗口无效。
 - `OOD_REJECTED` (拒识原因码)：自由能超阈或光害传感器越界。
+- `LIGHT_BAND_EXCEEDS_BORTLE_LIMIT` (光害闸门拒识原因码)：SQM 校准置信带下界越过营地 Bortle 等级的光害上限。
+- `LIGHT_BAND_ALL_REJECTED` (空池安全状态码)：光害置信带闸门拒绝了全部候选。
+- `ERR_INVALID_CALIBRATION_SAMPLE` (HTTP 400)：校准样本字段缺失、格式错误或特征名非 `sqm_mag`。
+- `ERR_DUPLICATE_CALIBRATION_SAMPLE` (HTTP 409)：校准样本 ID 重复注册。
+- `ERR_CALIBRATION_SAMPLE_NOT_FOUND` (HTTP 404)：撤回目标样本不存在。
+- `ERR_SLATE_RUN_NOT_FOUND` (HTTP 404)：replay 的 `run_id` 无归档记录。
+- `ERR_MISSING_BORTLE_SQM_FLOOR` (HTTP 400)：策略缺少某 Bortle 等级的 SQM 下限配置。
 - `ERR_STALE_POLICY_VERSION` (HTTP 409 / 400)：发布或回滚传入过期版本号。
 - `ERR_CYCLE_DETECTED` (HTTP 400)：阶段依赖图存在环路。
 - `ERR_ARCHIVE_EXPORT_FALLBACK` (降级标志)：导出路径不可写时保留数据库记录并回退响应。
+
+## 4. 归档回溯与回滚重放不变式
+- 每次排单在同一 SQLite WAL 事务内写入终排、逐营地决策与 `calibration_evidence_json` / `evidence_fingerprint`，保证归档凭据与精排实际凭据逐字节一致。
+- `GET /api/astro/replay?run_id=...`（CLI `replay --run-id`）只读取归档快照、**不重算**：策略回滚或样本撤回后，仍能拿回该排单当时的排名结果与凭据，并通过 `matches_active_policy` 标注其与当前生效策略哈希是否一致。
+- 校准样本的注册、撤回与排单归档均经 `BEGIN IMMEDIATE` 串行事务；并发提交由乐观版本锁与 WAL 写锁裁定，不产生丢失更新。

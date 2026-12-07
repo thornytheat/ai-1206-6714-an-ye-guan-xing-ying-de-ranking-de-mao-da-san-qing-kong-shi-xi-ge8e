@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -21,6 +22,7 @@ from stargaze_camp_rank.darksky_cfg_hub import (
     PolicyRollbackRequest,
     load_default_policy_payload,
 )
+from stargaze_camp_rank.light_audit import LightAuditService
 from stargaze_camp_rank.moonset_rerank import MoonsetRerankService
 from stargaze_camp_rank.sky_fine_ranker import SkyFineRankerService
 from stargaze_camp_rank.terrain_div_mix import mix_terrain_slate
@@ -47,6 +49,7 @@ class StargazeRankRuntime:
             self.store,
             config_dir=config_dir if config_dir is not None else default_config_dir(),
         )
+        self.light_audit = LightAuditService(self.store)
         self.fine_ranker = SkyFineRankerService(self.store)
         self.moonset_reranker = MoonsetRerankService(self.store)
         self.rank_logger = AstroRankLogService(self.store)
@@ -58,24 +61,65 @@ class StargazeRankRuntime:
         candidates_payload: list[dict[str, Any]],
         use_batch_welford: bool = False,
         export_path: str | Path | None = None,
+        use_light_audit: bool = True,
+        night_utc_date: str | None = None,
     ) -> dict[str, Any]:
         """Run full 7-stage stargazing camp ranking, diversity mixing, and archiving."""
         policy = self.cfg_hub.get_active_policy()
         bundle = prepare_expedition_bundle(expedition_payload, candidates_payload)
 
-        if use_batch_welford and bundle.eligible_camps:
+        light_audit_section = policy.light_audit
+        # The observation night label defaults deterministically to the UTC date of
+        # the observation window start, keeping evidence binding independent of
+        # candidate cohort composition.
+        resolved_night = night_utc_date or self._night_label_from_epoch(
+            bundle.expedition.obs_window.start_epoch
+        )
+
+        light_decision = None
+        light_rejected_dicts: list[dict[str, Any]] = []
+        evidence_dict: dict[str, Any] | None = None
+        evidence_fingerprint = ""
+
+        if use_light_audit:
+            evidence = self.light_audit.build_evidence(
+                night_utc_date=resolved_night,
+                calibration_priors=policy.calibration_priors,
+                min_nightly_samples=int(light_audit_section["min_nightly_samples"]),
+                prior_effective_count=float(light_audit_section["prior_effective_count"]),
+                confidence_level=float(light_audit_section["confidence_level"]),
+                welford_eps=policy.welford_eps,
+                bortle_sqm_floors={
+                    int(k): float(v) for k, v in light_audit_section["bortle_sqm_floors"].items()
+                },
+            )
+            light_decision = self.light_audit.apply_light_gate(evidence, bundle.eligible_camps)
+            light_rejected_dicts = [item.to_dict() for item in light_decision.rejected]
+            blocked_ids = {item.camp_id for item in light_decision.rejected}
+            gated_camps = tuple(
+                camp for camp in bundle.eligible_camps if camp.camp_id not in blocked_ids
+            )
+            # The frozen statistics handed to the fine-ranker are derived from the
+            # exact evidence credential, and the same credential is archived.
+            frozen_stats = LightAuditService.evidence_to_frozen_stats(evidence, policy.welford_eps)
+            evidence_dict = evidence.to_dict()
+            evidence_fingerprint = evidence.evidence_fingerprint
+        elif use_batch_welford and bundle.eligible_camps:
             frozen_stats = fit_welford_stats(bundle.eligible_camps, eps=policy.welford_eps)
+            gated_camps = bundle.eligible_camps
         else:
             frozen_stats = build_frozen_stats_from_priors(
                 policy.calibration_priors,
                 eps=policy.welford_eps,
             )
+            gated_camps = bundle.eligible_camps
 
         fine_result = self.fine_ranker.score_candidates(
             expedition=bundle.expedition,
-            camps=bundle.eligible_camps,
+            camps=gated_camps,
             policy=policy,
             frozen_stats=frozen_stats,
+            evidence_fingerprint=evidence_fingerprint,
         )
         diversity_result = mix_terrain_slate(
             ranked_camps=fine_result.ranked_camps,
@@ -91,6 +135,7 @@ class StargazeRankRuntime:
             diversity_result=diversity_result,
             policy=policy,
             ood_rejected_count=len(fine_result.ood_rejected),
+            light_band_rejected_count=len(light_rejected_dicts),
         )
 
         quarantined_dicts = [q.to_dict() for q in bundle.quarantined_camps]
@@ -108,9 +153,11 @@ class StargazeRankRuntime:
                 "relaxed_slots": diversity_result.relaxed_slots,
             },
             export_path=export_path,
+            light_gate_items=light_rejected_dicts,
+            calibration_evidence=evidence_dict,
         )
 
-        return {
+        response = {
             "run_id": archived.run_id,
             "expedition": bundle.expedition.to_dict(),
             "policy_version": policy.version,
@@ -124,6 +171,37 @@ class StargazeRankRuntime:
             "quarantined_camps": quarantined_dicts,
             "archive_record": archived.to_dict(),
         }
+        if light_decision is not None:
+            response["light_audit"] = light_decision.to_dict()
+        return response
+
+    @staticmethod
+    def _night_label_from_epoch(epoch_seconds: int) -> str:
+        """Derive the strict YYYY-MM-DD UTC night label from an epoch second."""
+        return datetime.fromtimestamp(int(epoch_seconds), tz=timezone.utc).strftime("%Y-%m-%d")
+
+    def register_calibration_sample(self, sample_payload: dict[str, Any]) -> dict[str, Any]:
+        """Register an independent same-night light-pollution calibration sample."""
+        return self.light_audit.register_sample(sample_payload).to_dict()
+
+    def revoke_calibration_sample(self, sample_id: str, reason: str) -> dict[str, Any]:
+        """Soft-revoke a calibration sample so new slates cannot reuse its evidence."""
+        return self.light_audit.revoke_sample(sample_id, reason).to_dict()
+
+    def list_calibration_samples(
+        self,
+        night_utc_date: str | None = None,
+        include_revoked: bool = True,
+    ) -> dict[str, Any]:
+        records = self.light_audit.list_samples(
+            night_utc_date=night_utc_date,
+            include_revoked=include_revoked,
+        )
+        return {"total_returned": len(records), "samples": [r.to_dict() for r in records]}
+
+    def replay_slate_run(self, run_id: str) -> dict[str, Any]:
+        """Replay an archived slate run, returning its original ranking and evidence."""
+        return self.rank_logger.replay_run(run_id, self.cfg_hub.get_active_policy())
 
     def publish_policy(
         self,
@@ -207,6 +285,26 @@ def build_parser() -> argparse.ArgumentParser:
     rank_p.add_argument("--candidates", default=None, help="Path to camp telemetry array JSON")
     rank_p.add_argument("--export", default=None, help="Optional atomic JSON export path")
     rank_p.add_argument("--batch-welford", action="store_true", help="Fit Welford stats on batch")
+    rank_p.add_argument(
+        "--no-light-audit",
+        action="store_true",
+        help="Disable same-night light-pollution calibration evidence gate",
+    )
+    rank_p.add_argument("--night-utc-date", default=None, help="Override YYYY-MM-DD UTC night label")
+
+    cal_p = sub.add_parser("calibration", help="Manage same-night light-pollution calibration samples")
+    cal_sub = cal_p.add_subparsers(dest="calibration_command", required=True)
+    cal_reg = cal_sub.add_parser("register", help="Register one calibration sample")
+    cal_reg.add_argument("--sample-file", required=True, help="Path to a single calibration sample JSON")
+    cal_rvk = cal_sub.add_parser("revoke", help="Soft-revoke one calibration sample")
+    cal_rvk.add_argument("--sample-id", required=True)
+    cal_rvk.add_argument("--reason", default="calibration_sample_revoked")
+    cal_ls = cal_sub.add_parser("list", help="List calibration samples")
+    cal_ls.add_argument("--night-utc-date", default=None)
+    cal_ls.add_argument("--active-only", action="store_true")
+
+    replay_p = sub.add_parser("replay", help="Replay an archived slate run with its original evidence")
+    replay_p.add_argument("--run-id", required=True)
 
     pub_p = sub.add_parser("publish", help="Publish a new ranking policy version")
     pub_p.add_argument("--expected-version", type=int, required=True)
@@ -253,7 +351,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 candidates_payload=cands,
                 use_batch_welford=bool(args.batch_welford),
                 export_path=args.export,
+                use_light_audit=not bool(args.no_light_audit),
+                night_utc_date=args.night_utc_date,
             )
+        elif args.command == "calibration":
+            if args.calibration_command == "register":
+                result = runtime.register_calibration_sample(_load_json(args.sample_file))
+            elif args.calibration_command == "revoke":
+                result = runtime.revoke_calibration_sample(args.sample_id, args.reason)
+            else:
+                result = runtime.list_calibration_samples(
+                    night_utc_date=args.night_utc_date,
+                    include_revoked=not bool(args.active_only),
+                )
+        elif args.command == "replay":
+            result = runtime.replay_slate_run(args.run_id)
         elif args.command == "publish":
             payload = (
                 _load_json(args.policy_file)

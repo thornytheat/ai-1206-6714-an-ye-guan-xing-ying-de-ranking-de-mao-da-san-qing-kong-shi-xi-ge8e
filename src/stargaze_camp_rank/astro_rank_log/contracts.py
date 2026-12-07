@@ -45,6 +45,8 @@ class ArchivedSlateRecord:
     metrics: dict[str, Any]
     created_at_utc: str
     export_status: dict[str, Any] | None = None
+    calibration_evidence: dict[str, Any] | None = None
+    evidence_fingerprint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -58,9 +60,12 @@ class ArchivedSlateRecord:
             "excluded": self.excluded,
             "metrics": self.metrics,
             "created_at_utc": self.created_at_utc,
+            "evidence_fingerprint": self.evidence_fingerprint,
         }
         if self.export_status is not None:
             data["export_status"] = self.export_status
+        if self.calibration_evidence is not None:
+            data["calibration_evidence"] = self.calibration_evidence
         return data
 
 

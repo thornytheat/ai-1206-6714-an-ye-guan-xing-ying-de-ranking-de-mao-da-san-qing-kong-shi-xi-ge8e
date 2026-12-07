@@ -17,6 +17,7 @@ from stargaze_camp_rank.darksky_cfg_hub.contracts import (
     DarkSkyPolicySnapshot,
     PolicyTransitionResult,
 )
+from stargaze_camp_rank.light_audit.light_fusion import DEFAULT_BORTLE_SQM_FLOORS
 
 REQUIRED_FEATURES = (
     "sqm_mag",
@@ -127,6 +128,8 @@ def validate_policy_payload(raw_payload: dict[str, Any]) -> dict[str, Any]:
             raise DarkSkyDomainError("ERR_INVALID_POLICY", f"Invalid calibration prior '{fname}'", 400)
         calibration_priors[fname] = {"mean": mean_v, "std": std_v}
 
+    light_audit = _validate_light_audit(raw_payload.get("light_audit", {}))
+
     return {
         "policy_id": policy_id,
         "temperature": temperature,
@@ -145,11 +148,82 @@ def validate_policy_payload(raw_payload: dict[str, Any]) -> dict[str, Any]:
             "decay_blend_alpha": blend_alpha,
         },
         "calibration_priors": calibration_priors,
+        "light_audit": light_audit,
+    }
+
+
+def _validate_light_audit(raw_section: Any) -> dict[str, Any]:
+    """Validate the light-pollution audit section, filling defaults for legacy policies."""
+    if raw_section is None:
+        raw_section = {}
+    if not isinstance(raw_section, dict):
+        raise DarkSkyDomainError("ERR_INVALID_POLICY", "light_audit must be a JSON object", 400)
+
+    min_nightly = int(raw_section.get("min_nightly_samples", 3))
+    if min_nightly < 1:
+        raise DarkSkyDomainError("ERR_INVALID_POLICY", "light_audit.min_nightly_samples must be >= 1", 400)
+
+    prior_eff = float(raw_section.get("prior_effective_count", 10.0))
+    if not math.isfinite(prior_eff) or prior_eff <= 0.0:
+        raise DarkSkyDomainError(
+            "ERR_INVALID_POLICY",
+            "light_audit.prior_effective_count must be positive finite",
+            400,
+        )
+
+    conf_level = float(raw_section.get("confidence_level", 0.95))
+    if not (0.0 < conf_level < 1.0):
+        raise DarkSkyDomainError(
+            "ERR_INVALID_POLICY",
+            "light_audit.confidence_level must lie strictly inside (0, 1)",
+            400,
+        )
+
+    raw_floors = raw_section.get("bortle_sqm_floors", {})
+    if not isinstance(raw_floors, dict):
+        raise DarkSkyDomainError(
+            "ERR_INVALID_POLICY",
+            "light_audit.bortle_sqm_floors must be a JSON object keyed by Bortle class",
+            400,
+        )
+    floors: dict[int, float] = dict(DEFAULT_BORTLE_SQM_FLOORS)
+    for key, val in raw_floors.items():
+        try:
+            bortle_key = int(key)
+        except (TypeError, ValueError) as exc:
+            raise DarkSkyDomainError(
+                "ERR_INVALID_POLICY",
+                f"light_audit.bortle_sqm_floors key {key!r} must be an integer Bortle class",
+                400,
+            ) from exc
+        if not (1 <= bortle_key <= 9):
+            raise DarkSkyDomainError(
+                "ERR_INVALID_POLICY",
+                f"light_audit.bortle_sqm_floors key {bortle_key} outside Bortle range [1, 9]",
+                400,
+            )
+        floor_v = float(val)
+        if not math.isfinite(floor_v) or not (10.0 <= floor_v <= 25.0):
+            raise DarkSkyDomainError(
+                "ERR_INVALID_POLICY",
+                f"light_audit.bortle_sqm_floors[{bortle_key}] must be a finite SQM value in [10, 25]",
+                400,
+            )
+        floors[bortle_key] = floor_v
+
+    return {
+        "min_nightly_samples": min_nightly,
+        "prior_effective_count": prior_eff,
+        "confidence_level": conf_level,
+        "bortle_sqm_floors": {str(k): float(v) for k, v in sorted(floors.items())},
     }
 
 
 def _row_to_snapshot(row: Any) -> DarkSkyPolicySnapshot:
     payload = json.loads(row["payload_json"])
+    # Backward compatibility: policies persisted before light_audit existed
+    # receive validated defaults instead of failing historical replays.
+    light_audit = _validate_light_audit(payload.get("light_audit", {}))
     return DarkSkyPolicySnapshot(
         version=int(row["version"]),
         policy_id=str(row["policy_id"]),
@@ -167,6 +241,7 @@ def _row_to_snapshot(row: Any) -> DarkSkyPolicySnapshot:
         },
         created_at_utc=str(row["created_at_utc"]),
         note=str(row["note"]),
+        light_audit=light_audit,
     )
 
 

@@ -321,8 +321,35 @@ class DarkSkyWalStore:
                 invalidated_modules_json TEXT NOT NULL,
                 recorded_at_utc TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS light_calibration_samples (
+                sample_id TEXT PRIMARY KEY,
+                night_utc_date TEXT NOT NULL,
+                feature_name TEXT NOT NULL,
+                value REAL NOT NULL,
+                source TEXT NOT NULL,
+                collected_at_epoch INTEGER NOT NULL,
+                is_revoked INTEGER NOT NULL DEFAULT 0,
+                revoked_reason TEXT NOT NULL DEFAULT '',
+                registered_at_utc TEXT NOT NULL,
+                revoked_at_utc TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_light_samples_night_feature
+                ON light_calibration_samples (night_utc_date, feature_name, is_revoked);
             """
         )
+        # Forward-compatible column migration: archives now carry the exact calibration
+        # credential used by the fine-ranker so replay never recomputes with newer evidence.
+        existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(astro_slate_runs);").fetchall()}
+        if "calibration_evidence_json" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE astro_slate_runs ADD COLUMN calibration_evidence_json TEXT;"
+            )
+        if "evidence_fingerprint" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE astro_slate_runs ADD COLUMN evidence_fingerprint TEXT NOT NULL DEFAULT '';"
+            )
 
     @contextmanager
     def immediate_transaction(self) -> Iterator[sqlite3.Connection]:

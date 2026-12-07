@@ -20,6 +20,10 @@ ROUTES_CATALOG: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/astro/policy/publish", "summary": "Publish new ranking policy version with optimistic lock"},
     {"method": "POST", "path": "/api/astro/policy/rollback", "summary": "Rollback active ranking policy version with optimistic lock"},
     {"method": "GET", "path": "/api/astro/logs", "summary": "Query archived stargazing ranking slates"},
+    {"method": "POST", "path": "/api/astro/calibration/register", "summary": "Register an independent same-night light-pollution calibration sample"},
+    {"method": "POST", "path": "/api/astro/calibration/revoke", "summary": "Soft-revoke a calibration sample so new slates cannot reuse its evidence"},
+    {"method": "GET", "path": "/api/astro/calibration/samples", "summary": "List calibration samples with optional night and revocation filters"},
+    {"method": "GET", "path": "/api/astro/replay", "summary": "Replay an archived slate run with its original ranking and calibration evidence"},
 ]
 
 
@@ -84,6 +88,25 @@ def _make_handler(runtime: StargazeRankRuntime) -> type[BaseHTTPRequestHandler]:
                         raise DarkSkyDomainError("ERR_INVALID_QUERY", "limit must be an integer", 400) from exc
                     exp_id = qs.get("expedition_id", [None])[0]
                     self._send_json(HTTPStatus.OK, runtime.query_logs(limit=limit, expedition_id=exp_id))
+                elif path == "/api/astro/calibration/samples":
+                    night = qs.get("night_utc_date", [None])[0]
+                    active_only = qs.get("active_only", ["false"])[0].lower() in ("1", "true", "yes")
+                    self._send_json(
+                        HTTPStatus.OK,
+                        runtime.list_calibration_samples(
+                            night_utc_date=night,
+                            include_revoked=not active_only,
+                        ),
+                    )
+                elif path == "/api/astro/replay":
+                    run_id = qs.get("run_id", [None])[0]
+                    if not run_id:
+                        raise DarkSkyDomainError(
+                            code="ERR_INVALID_QUERY",
+                            message="run_id query parameter is required",
+                            http_status=400,
+                        )
+                    self._send_json(HTTPStatus.OK, runtime.replay_slate_run(run_id))
                 else:
                     self._send_json(
                         HTTPStatus.NOT_FOUND,
@@ -111,8 +134,30 @@ def _make_handler(runtime: StargazeRankRuntime) -> type[BaseHTTPRequestHandler]:
                         candidates_payload=candidates,
                         use_batch_welford=bool(body.get("use_batch_welford", False)),
                         export_path=body.get("export_path"),
+                        use_light_audit=bool(body.get("use_light_audit", True)),
+                        night_utc_date=body.get("night_utc_date"),
                     )
                     self._send_json(HTTPStatus.OK, result)
+                elif path == "/api/astro/calibration/register":
+                    self._send_json(
+                        HTTPStatus.OK,
+                        runtime.register_calibration_sample(body),
+                    )
+                elif path == "/api/astro/calibration/revoke":
+                    sample_id = body.get("sample_id")
+                    if not isinstance(sample_id, str) or not sample_id.strip():
+                        raise DarkSkyDomainError(
+                            code="ERR_INVALID_CALIBRATION_SAMPLE",
+                            message="sample_id must be a non-empty string",
+                            http_status=400,
+                        )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        runtime.revoke_calibration_sample(
+                            sample_id=sample_id,
+                            reason=str(body.get("reason", "calibration_sample_revoked")),
+                        ),
+                    )
                 elif path == "/api/astro/policy/publish":
                     expected_ver = body.get("expected_version")
                     policy_payload = body.get("policy_payload")

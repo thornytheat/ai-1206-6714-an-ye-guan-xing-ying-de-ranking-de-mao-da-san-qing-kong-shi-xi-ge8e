@@ -47,6 +47,7 @@ class MoonsetRerankService:
         diversity_result: TerrainDiversityResult,
         policy: DarkSkyPolicySnapshot,
         ood_rejected_count: int = 0,
+        light_band_rejected_count: int = 0,
     ) -> MoonsetRerankResult:
         """Apply half-open clear-window overlap and decay weighting safely."""
         slot_key = canonical_config_hash(
@@ -54,6 +55,7 @@ class MoonsetRerankService:
                 "camp_ids": [s.camp.camp_id for s in diversity_result.slots],
                 "probs": [round(s.camp.calibrated_prob, 9) for s in diversity_result.slots],
                 "ood_rejected_count": ood_rejected_count,
+                "light_band_rejected_count": light_band_rejected_count,
             }
         )
         cache_key = (policy.config_hash, expedition.raw_fingerprint, slot_key)
@@ -161,6 +163,7 @@ class MoonsetRerankService:
             ood_rejected_count=ood_rejected_count,
             window_blocked_count=len(blocked),
             final_count=len(final_slate),
+            light_band_rejected_count=light_band_rejected_count,
         )
         mean_score = (
             sum(item.final_score for item in final_slate) / len(final_slate)
